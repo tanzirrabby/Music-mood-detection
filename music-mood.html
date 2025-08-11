@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>AI Music Mood Detector</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <script src="https://unpkg.com/meyda@5.4.0/dist/web/meyda.min.js"></script>
+  <style>
+    :root { --bg:#111; --accent:#00d1ff; }
+    html,body { height:100%; margin:0; font-family:Inter,system-ui,Segoe UI,Roboto,Arial;}
+    body { display:flex; align-items:center; justify-content:center; background:var(--bg); color:white; transition:background 0.6s ease;}
+    .card { width:920px; max-width:95vw; background:rgba(0,0,0,0.35); border-radius:12px; padding:20px; box-shadow:0 10px 30px rgba(0,0,0,0.6);}
+    h1 { margin:0 0 10px 0; font-size:22px;}
+    .controls { display:flex; gap:12px; align-items:center; margin:12px 0;}
+    button, input[type=file] { padding:10px 14px; border-radius:8px; border: none; background:#222; color:#fff; cursor:pointer;}
+    .meter { height:6px; background:rgba(255,255,255,0.12); border-radius:6px; overflow:hidden;}
+    .bar { height:100%; width:0%; background:linear-gradient(90deg,#fff,#00ffd5); transition:width 0.2s ease;}
+    .panel { display:flex; gap:18px; align-items:center; }
+    .visual { flex:1; min-height:220px; background:transparent; border-radius:8px; display:flex; align-items:center; justify-content:center; flex-direction:column;}
+    .mood { font-size:28px; margin-top:8px; display:flex; gap:12px; align-items:center;}
+    .emoji { font-size:46px; }
+    .features { width:260px; }
+    .feat-row { display:flex; justify-content:space-between; margin:8px 0; font-size:13px; color:#ddd;}
+    small { color:#bbb; }
+    .footer { margin-top:12px; font-size:13px; color:#ccc; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>AI Music Mood Detector 🎶</h1>
+    <div class="controls">
+      <button id="btn-mic">🎤 Use Microphone</button>
+      <input id="audioFile" type="file" accept="audio/*" />
+      <button id="btn-stop">⏹ Stop</button>
+      <small id="status">Ready</small>
+    </div>
+
+    <div class="panel">
+      <div class="visual" id="visual">
+        <div id="mood-emoji" class="emoji">🤖</div>
+        <div id="mood-label" class="mood">Waiting for audio...</div>
+        <div class="meter" style="width:70%; margin-top:18px;"><div class="bar" id="energyBar"></div></div>
+      </div>
+
+      <div class="features">
+        <div class="feat-row"><span>RMS</span><span id="rms">0.00</span></div>
+        <div class="feat-row"><span>Spectral Centroid</span><span id="centroid">0</span></div>
+        <div class="feat-row"><span>Flatness</span><span id="flatness">0.00</span></div>
+        <div class="feat-row"><span>Tempo (est)</span><span id="tempo">—</span></div>
+        <div class="feat-row"><span>Confidence</span><span id="conf">—</span></div>
+        <div class="footer">Heuristic classifier based on energy & brightness — quick and demo-ready.</div>
+      </div>
+    </div>
+  </div>
+
+<script>
+/*
+Music Mood Detector (heuristic)
+- Uses Meyda to extract features: rms, spectral centroid, spectralFlatness
+- Keeps running min/max for normalization and computes a mood label:
+  Energetic, Happy, Chill, Sad, Ambient
+- Live mic or uploaded audio file supported.
+*/
+
+let audioCtx, sourceNode, analyzerNode, meyda;
+let running = false;
+let rmsDisp = document.getElementById('rms');
+let centDisp = document.getElementById('centroid');
+let flatDisp = document.getElementById('flatness');
+let tempoDisp = document.getElementById('tempo');
+let confDisp = document.getElementById('conf');
+let moodLabel = document.getElementById('mood-label');
+let moodEmoji = document.getElementById('mood-emoji');
+let energyBar = document.getElementById('energyBar');
+let status = document.getElementById('status');
+
+const audioFileInput = document.getElementById('audioFile');
+const btnMic = document.getElementById('btn-mic');
+const btnStop = document.getElementById('btn-stop');
+
+let history = []; // store last N feature frames for smoothing
+const SMOOTH = 12;
+
+// running min/max for normalization
+let rmsMin=1e9, rmsMax=0, centMin=1e9, centMax=0, flatMin=1e9, flatMax=0;
+
+function ensureAudioCtx(){
+  if (!audioCtx) {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  }
+}
+
+function startMeydaFromSource(src){
+  ensureAudioCtx();
+  sourceNode = src;
+  analyzerNode = audioCtx.createAnalyser();
+  analyzerNode.fftSize = 1024;
+  sourceNode.connect(analyzerNode);
+  // When using audio element playback or mic, we connect analyzer to destination optionally
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+
+  meyda = Meyda.createMeydaAnalyzer({
+    audioContext: audioCtx,
+    source: sourceNode,
+    bufferSize: 1024,
+    featureExtractors: ['rms','spectralCentroid','spectralFlatness'],
+    callback: (features) => {
+      processFeatures(features);
+    }
+  });
+  meyda.start();
+  running = true;
+  status.innerText = 'Listening...';
+}
+
+function processFeatures(f){
+  // update running min/max
+  let rms = f.rms || 0;
+  let cent = f.spectralCentroid || 0;
+  let flat = f.spectralFlatness || 0;
+
+  if (rms < rmsMin) rmsMin = rms;
+  if (rms > rmsMax) rmsMax = rms;
+  if (cent < centMin) centMin = cent;
+  if (cent > centMax) centMax = cent;
+  if (flat < flatMin) flatMin = flat;
+  if (flat > flatMax) flatMax = flat;
+
+  // keep a short history for smoothing
+  history.push({rms, cent, flat, t: performance.now()});
+  if (history.length > SMOOTH) history.shift();
+
+  // compute smoothed values (median)
+  const rmsAvg = median(history.map(h=>h.rms));
+  const centAvg = median(history.map(h=>h.cent));
+  const flatAvg = median(history.map(h=>h.flat));
+
+  // normalized [0..1]
+  const nrms = normalize(rmsAvg, rmsMin, Math.max(rmsMax, 1e-6));
+  const ncent = normalize(centAvg, centMin, Math.max(centMax, 1e-6));
+  const nflat = normalize(flatAvg, flatMin, Math.max(flatMax, 1e-6));
+
+  // simple heuristic classifier:
+  // energetic: high energy + high centroid
+  // happy: medium-high energy + medium-high centroid + low flatness
+  // chill: medium energy + medium centroid
+  // sad: low energy + low centroid
+  // ambient: low centroid but higher flatness
+  let mood='Unknown', emoji='🤖', conf=0;
+
+  // basic score components
+  const energy = nrms;
+  const brightness = ncent;
+  const noisiness = nflat; // higher means more noise/flat spectrum
+
+  // score rules (tuned for demo)
+  const energeticScore = 0.6*energy + 0.4*brightness;
+  const happyScore     = 0.5*energy + 0.45*brightness - 0.3*noisiness;
+  const chillScore     = 0.5*energy + 0.3*brightness;
+  const sadScore       = 1.0 - energy - 0.2*brightness;
+  const ambientScore   = 0.6*noisiness + 0.4*(1-brightness);
+
+  const scores = { energetic:energeticScore, happy:happyScore, chill:chillScore, sad:sadScore, ambient:ambientScore };
+  const sorted = Object.entries(scores).sort((a,b)=>b[1]-a[1]);
+  mood = capitalize(sorted[0][0]);
+  conf = Math.max(0, Math.min(1, sorted[0][1])); // clamp 0..1
+
+  // Visual adjustments
+  const bg = moodToColor(mood);
+  document.body.style.background = bg;
+  moodLabel.innerText = `${mood}  •  energy ${(energy*100|0)}%`;
+  moodEmoji.innerText = moodToEmoji(mood);
+  rmsDisp.innerText = rmsAvg.toFixed(3);
+  centDisp.innerText = centAvg.toFixed(0);
+  flatDisp.innerText = flatAvg.toFixed(3);
+  confDisp.innerText = (conf*100 | 0) + '%';
+  energyBar.style.width = (energy*100|0) + '%';
+}
+
+// helpers
+function median(arr){ if(!arr.length) return 0; const s=[...arr].sort((a,b)=>a-b); const m = Math.floor(s.length/2); return s.length%2? s[m] : (s[m-1]+s[m])/2;}
+function normalize(v,min,max){ if(max<=min) return 0; return (v-min)/(max-min); }
+function capitalize(s){ return s.charAt(0).toUpperCase()+s.slice(1); }
+function moodToEmoji(m){
+  return { Energetic:'💥', Happy:'😄', Chill:'😌', Sad:'😔', Ambient:'🌫️' }[m] || '🎧';
+}
+function moodToColor(m){
+  return {
+    Energetic: 'linear-gradient(135deg,#ff6b6b,#ffb86b)',
+    Happy: 'linear-gradient(135deg,#ffd86b,#ff6bcb)',
+    Chill: 'linear-gradient(135deg,#6be7ff,#6b9bff)',
+    Sad: 'linear-gradient(135deg,#434343,#2b2b52)',
+    Ambient: 'linear-gradient(135deg,#5d5fef,#b9a3ff)'
+  }[m] || '#111';
+}
+
+// Microphone flow
+btnMic.onclick = async () => {
+  if (running) return;
+  try {
+    ensureAudioCtx();
+    const stream = await navigator.mediaDevices.getUserMedia({audio:true});
+    const src = audioCtx.createMediaStreamSource(stream);
+    startMeydaFromSource(src);
+  } catch (e) {
+    alert('Microphone access denied or not available.');
+  }
+};
+
+// Stop
+btnStop.onclick = () => {
+  if (meyda) { meyda.stop(); meyda = null; }
+  if (sourceNode) { try{ sourceNode.disconnect(); }catch(e){} }
+  running = false;
+  status.innerText = 'Stopped';
+};
+
+// File upload: create HTMLAudioElement and connect
+audioFileInput.onchange = async (ev) => {
+  const file = ev.target.files[0];
+  if (!file) return;
+  if (running) { btnStop.click(); await new Promise(r=>setTimeout(r,200)); }
+  ensureAudioCtx();
+
+  const fileURL = URL.createObjectURL(file);
+  const audio = new Audio();
+  audio.src = fileURL;
+  audio.crossOrigin = "anonymous";
+  audio.loop = false;
+  await audio.play().catch(()=>{ /* autoplay may be blocked until user interacts */ });
+
+  const media = audioCtx.createMediaElementSource(audio);
+  // connect to destination so user can hear
+  media.connect(audioCtx.destination);
+  startMeydaFromSource(media);
+
+  // tempo estimation (lightweight): use onset detection via energy peaks (approx)
+  estimateTempoFromAudio(audio, audioCtx).then(t => tempoDisp.innerText = t ? (t|0)+' BPM' : '—');
+};
+
+// Rough tempo estimate by analyzing short-time energy peaks (not super accurate but fine for demo)
+async function estimateTempoFromAudio(audioEl, ctx){
+  try {
+    const offlineCtx = new OfflineAudioContext(1, 44100*10, 44100);
+    const response = await fetch(audioEl.src);
+    const arrayBuffer = await response.arrayBuffer();
+    const decoded = await offlineCtx.decodeAudioData(arrayBuffer);
+    // downmix
+    const channelData = decoded.getChannelData(0);
+    const hop = 1024;
+    const energies = [];
+    for(let i=0;i<channelData.length;i+=hop){
+      let sum=0; for(let j=0;j<hop && i+j<channelData.length;j++){ const s=channelData[i+j]; sum += s*s; }
+      energies.push(sum);
+    }
+    // detect peaks
+    const mean = energies.reduce((a,b)=>a+b,0)/energies.length;
+    const peaks = energies.map((e,i)=>e>mean*1.4? i: -1).filter(i=>i>=0);
+    if(peaks.length<2) return null;
+    const intervals = [];
+    for(let i=1;i<peaks.length;i++){ intervals.push((peaks[i]-peaks[i-1])*(hop/decoded.sampleRate)); }
+    if(intervals.length==0) return null;
+    const avgSec = intervals.reduce((a,b)=>a+b,0)/intervals.length;
+    if(!(avgSec>0)) return null;
+    const bpm = 60/avgSec;
+    return bpm;
+  } catch (e){ console.warn('Tempo estimation failed', e); return null; }
+}
+</script>
+</body>
+</html>
